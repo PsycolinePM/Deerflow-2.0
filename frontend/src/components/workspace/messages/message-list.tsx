@@ -1,6 +1,6 @@
 import type { Message } from "@langchain/langgraph-sdk";
 import type { BaseStream } from "@langchain/langgraph-sdk/react";
-import { useMemo } from "react";
+import { useCallback, useMemo } from "react";
 
 import {
   Conversation,
@@ -69,11 +69,8 @@ export function MessageList({
     () => buildTokenDebugSteps(messages, t),
     [messages, t],
   );
-  if (thread.isThreadLoading && messages.length === 0) {
-    return <MessageListSkeleton />;
-  }
 
-  const renderAssistantCopyButton = (messages: Message[]) => {
+  const renderAssistantCopyButton = useCallback((messages: Message[]) => {
     const clipboardData = [...messages]
       .reverse()
       .filter((message) => message.type === "ai")
@@ -92,50 +89,57 @@ export function MessageList({
         <CopyButton clipboardData={clipboardData} />
       </div>
     );
-  };
+  }, []);
 
-  const renderTokenUsage = ({
-    messages,
-    turnUsageMessages,
-    inlineDebug = true,
-    debugMessageIds,
-  }: {
-    messages: Message[];
-    turnUsageMessages?: Message[] | null;
-    inlineDebug?: boolean;
-    debugMessageIds?: string[];
-  }) => {
-    if (tokenUsageInlineMode === "per_turn") {
-      return (
-        <MessageTokenUsageList
-          enabled={true}
-          isLoading={thread.isLoading}
-          messages={turnUsageMessages ?? []}
-        />
-      );
-    }
+  const renderTokenUsage = useCallback(
+    ({
+      messages,
+      turnUsageMessages,
+      inlineDebug = true,
+      debugMessageIds,
+    }: {
+      messages: Message[];
+      turnUsageMessages?: Message[] | null;
+      inlineDebug?: boolean;
+      debugMessageIds?: string[];
+    }) => {
+      if (tokenUsageInlineMode === "per_turn") {
+        return (
+          <MessageTokenUsageList
+            enabled={true}
+            isLoading={thread.isLoading}
+            messages={turnUsageMessages ?? []}
+          />
+        );
+      }
 
-    if (tokenUsageInlineMode === "step_debug" && inlineDebug) {
-      const messageIds = new Set(
-        debugMessageIds ??
-          messages
-            .filter((message) => message.type === "ai")
-            .map((message) => message.id)
-            .filter((id): id is string => typeof id === "string"),
-      );
-      return (
-        <MessageTokenUsageDebugList
-          enabled={true}
-          isLoading={thread.isLoading}
-          steps={tokenDebugSteps.filter((step) =>
-            messageIds.has(step.messageId),
-          )}
-        />
-      );
-    }
+      if (tokenUsageInlineMode === "step_debug" && inlineDebug) {
+        const messageIds = new Set(
+          debugMessageIds ??
+            messages
+              .filter((message) => message.type === "ai")
+              .map((message) => message.id)
+              .filter((id): id is string => typeof id === "string"),
+        );
+        return (
+          <MessageTokenUsageDebugList
+            enabled={true}
+            isLoading={thread.isLoading}
+            steps={tokenDebugSteps.filter((step) =>
+              messageIds.has(step.messageId),
+            )}
+          />
+        );
+      }
 
-    return null;
-  };
+      return null;
+    },
+    [thread.isLoading, tokenDebugSteps, tokenUsageInlineMode],
+  );
+
+  if (thread.isThreadLoading && messages.length === 0) {
+    return <MessageListSkeleton />;
+  }
 
   return (
     <Conversation

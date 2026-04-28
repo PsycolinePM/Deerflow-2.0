@@ -12,6 +12,7 @@ from deerflow.config.paths import get_paths
 from deerflow.sandbox.sandbox_provider import SandboxProvider, get_sandbox_provider
 from deerflow.uploads.manager import (
     PathTraversalError,
+    UnsafeUploadPathError,
     delete_file_safe,
     enrich_file_listing,
     ensure_uploads_dir,
@@ -20,6 +21,7 @@ from deerflow.uploads.manager import (
     normalize_filename,
     upload_artifact_url,
     upload_virtual_path,
+    write_upload_file_no_symlink,
 )
 from deerflow.utils.file_conversion import CONVERTIBLE_EXTENSIONS, convert_file_to_markdown
 
@@ -118,8 +120,7 @@ async def upload_files(
 
         try:
             content = await file.read()
-            file_path = uploads_dir / safe_filename
-            file_path.write_bytes(content)
+            file_path = write_upload_file_no_symlink(uploads_dir, safe_filename, content)
 
             virtual_path = upload_virtual_path(safe_filename)
 
@@ -154,6 +155,9 @@ async def upload_files(
 
             uploaded_files.append(file_info)
 
+        except UnsafeUploadPathError as e:
+            logger.warning("Skipping upload with unsafe destination %s: %s", file.filename, e)
+            continue
         except Exception as e:
             logger.error(f"Failed to upload {file.filename}: {e}")
             raise HTTPException(status_code=500, detail=f"Failed to upload {file.filename}: {str(e)}")

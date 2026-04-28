@@ -316,9 +316,9 @@ def _available_skill_names(agent_config, is_bootstrap: bool) -> set[str] | None:
 
 def _load_enabled_skills_for_tool_policy(available_skills: set[str] | None) -> list[Skill]:
     try:
-        from deerflow.skills import load_skills
+        from deerflow.agents.lead_agent.prompt import get_cached_enabled_skills
 
-        skills = list(load_skills(enabled_only=True))
+        skills = get_cached_enabled_skills()
     except Exception:
         logger.warning("Failed to load skills for allowed-tools policy", exc_info=True)
         return []

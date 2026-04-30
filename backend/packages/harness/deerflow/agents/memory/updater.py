@@ -8,9 +8,12 @@ import json
 import logging
 import math
 import re
+import threading
 import uuid
-from collections.abc import Awaitable
+from collections.abc import Coroutine
 from typing import Any
+
+import httpx
 
 from deerflow.agents.memory.prompt import (
     MEMORY_UPDATE_PROMPT,
@@ -21,16 +24,88 @@ from deerflow.agents.memory.storage import (
     get_memory_storage,
     utc_now_iso_z,
 )
+from deerflow.config import get_app_config
 from deerflow.config.memory_config import get_memory_config
 from deerflow.models import create_chat_model
+from deerflow.reflection import resolve_class
 
 logger = logging.getLogger(__name__)
 
-_SYNC_MEMORY_UPDATER_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
-    max_workers=4,
-    thread_name_prefix="memory-updater-sync",
-)
-atexit.register(lambda: _SYNC_MEMORY_UPDATER_EXECUTOR.shutdown(wait=False))
+# ---------------------------------------------------------------------------
+# Dedicated event loop for memory-update async work — lazy-initialized.
+#
+# The loop, thread, and httpx client are created on first call to
+# _run_async_update_sync() (i.e. only when a memory update is actually
+# triggered), so import-time overhead is zero in processes/tests that never
+# execute memory updates.
+#
+# Background: asyncio.run() creates a new event loop and CLOSES it after
+# each call.  langchain_openai caches a single httpx.AsyncClient per
+# (base_url, timeout) via @lru_cache.  Connections created inside the
+# short-lived loop are bound to that loop; once it closes they become
+# invalid but stay in the pool, causing "RuntimeError: Event loop is
+# closed" when the main agent reuses them.
+# ---------------------------------------------------------------------------
+_MEMORY_LOOP: asyncio.AbstractEventLoop | None = None
+_MEMORY_HTTP_CLIENT: httpx.AsyncClient | None = None
+_MEMORY_INIT_LOCK = threading.Lock()
+_MEMORY_ATEXIT_REGISTERED = False
+
+
+def _start_memory_loop(loop: asyncio.AbstractEventLoop) -> None:
+    """Thread target: register the loop for this thread, then run it forever."""
+    asyncio.set_event_loop(loop)
+    loop.run_forever()
+
+
+def _ensure_memory_loop() -> tuple[asyncio.AbstractEventLoop, httpx.AsyncClient]:
+    """Lazily create the dedicated memory event loop and HTTP client on first use."""
+    global _MEMORY_LOOP, _MEMORY_HTTP_CLIENT, _MEMORY_ATEXIT_REGISTERED
+    if _MEMORY_LOOP is not None:
+        # Already initialized — both globals are non-None at this point.
+        assert _MEMORY_HTTP_CLIENT is not None
+        return _MEMORY_LOOP, _MEMORY_HTTP_CLIENT
+    with _MEMORY_INIT_LOCK:
+        if _MEMORY_LOOP is not None:
+            assert _MEMORY_HTTP_CLIENT is not None
+            return _MEMORY_LOOP, _MEMORY_HTTP_CLIENT
+        loop = asyncio.new_event_loop()
+        # timeout=None: no httpx-level timeout — defer to the LangChain/OpenAI
+        # SDK's own timeout settings (configured per model in config.yaml).  A
+        # hard httpx default (5 s) would override those and cause spurious failures
+        # on models with intentionally high latencies.
+        client = httpx.AsyncClient(timeout=None)
+        threading.Thread(
+            target=_start_memory_loop,
+            args=(loop,),
+            name="memory-event-loop",
+            daemon=True,
+        ).start()
+        _MEMORY_LOOP = loop
+        _MEMORY_HTTP_CLIENT = client
+        if not _MEMORY_ATEXIT_REGISTERED:
+            atexit.register(_shutdown_memory_loop)
+            _MEMORY_ATEXIT_REGISTERED = True
+    return loop, client
+
+
+def _shutdown_memory_loop() -> None:
+    """Gracefully close the dedicated HTTP client and stop the memory loop."""
+    loop = _MEMORY_LOOP
+    client = _MEMORY_HTTP_CLIENT
+    if loop is None:
+        return
+    try:
+        future = asyncio.run_coroutine_threadsafe(client.aclose(), loop)  # type: ignore[union-attr]
+        future.result(timeout=5)
+    except Exception:
+        pass
+    finally:
+        try:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(loop.stop)
+        except Exception:
+            pass
 
 
 def _create_empty_memory() -> dict[str, Any]:
@@ -222,23 +297,32 @@ def _extract_text(content: Any) -> str:
     return str(content)
 
 
-def _run_async_update_sync(coro: Awaitable[bool]) -> bool:
-    """Run an async memory update from sync code, including nested-loop contexts."""
+def _run_async_update_sync(coro: Coroutine[Any, Any, bool]) -> bool:
+    """Run an async memory update from sync code on the dedicated memory loop.
+
+    Uses a persistent dedicated event loop instead of asyncio.run() to prevent
+    closing the loop after each call.  asyncio.run() closes the loop on return,
+    which invalidates any connections the memory updater's httpx client created
+    in that loop — those stale connections then pollute the shared @lru_cache'd
+    client used by the main agent, causing 'Event loop is closed' errors on the
+    next LLM call.
+
+    Note: this function blocks the calling thread.  In production it is only
+    invoked from a threading.Timer callback (a plain OS thread, not an asyncio
+    event loop thread), so blocking is safe.  Callers in async contexts should
+    use aupdate_memory() instead.
+    """
+    loop, _ = _ensure_memory_loop()
     handed_off = False
-
     try:
+        future = asyncio.run_coroutine_threadsafe(coro, loop)
+        handed_off = True  # coroutine is now owned by _MEMORY_LOOP
         try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
-
-        if loop is not None and loop.is_running():
-            future = _SYNC_MEMORY_UPDATER_EXECUTOR.submit(asyncio.run, coro)
-            handed_off = True
-            return future.result()
-
-        handed_off = True
-        return asyncio.run(coro)
+            return future.result(timeout=300)
+        except concurrent.futures.TimeoutError:
+            future.cancel()
+            logger.warning("Memory update timed out after 300 s; cancelled")
+            return False
     except Exception:
         if not handed_off:
             close = getattr(coro, "close", None)
@@ -247,11 +331,10 @@ def _run_async_update_sync(coro: Awaitable[bool]) -> bool:
                     close()
                 except Exception:
                     logger.debug(
-                        "Failed to close un-awaited memory update coroutine",
+                        "Failed to close un-scheduled memory update coroutine",
                         exc_info=True,
                     )
-
-        logger.exception("Failed to run async memory update from sync context")
+        logger.exception("Failed to run async memory update")
         return False
 
 
@@ -301,6 +384,23 @@ def _fact_content_key(content: Any) -> str | None:
     return stripped.casefold()
 
 
+def _uses_chatopenai_async_client(model_use: str) -> bool:
+    """Return whether the provider class is ChatOpenAI-based.
+
+    This includes direct ``langchain_openai:*`` classes and local wrappers
+    that subclass ``langchain_openai.ChatOpenAI`` (e.g.
+    ``deerflow.models.patched_openai:PatchedChatOpenAI``).
+    """
+    if model_use.startswith("langchain_openai:"):
+        return True
+    try:
+        model_class = resolve_class(model_use)
+    except (ImportError, ValueError):
+        return False
+
+    return any(base.__name__ == "ChatOpenAI" and base.__module__.startswith("langchain_openai") for base in model_class.__mro__)
+
+
 class MemoryUpdater:
     """Updates memory using LLM based on conversation context."""
 
@@ -316,7 +416,16 @@ class MemoryUpdater:
         """Get the model for memory updates."""
         config = get_memory_config()
         model_name = self._model_name or config.model_name
-        return create_chat_model(name=model_name, thinking_enabled=False)
+        # Only inject the dedicated httpx client for OpenAI-compatible models.
+        # Other providers (Anthropic, Ollama, etc.) do not accept http_async_client
+        # and would raise TypeError.
+        app_cfg = get_app_config()
+        model_cfg = app_cfg.get_model_config(model_name)
+        extra: dict[str, Any] = {}
+        if model_cfg is not None and _uses_chatopenai_async_client(model_cfg.use):
+            _, client = _ensure_memory_loop()
+            extra["http_async_client"] = client
+        return create_chat_model(name=model_name, thinking_enabled=False, **extra)
 
     def _build_correction_hint(
         self,
